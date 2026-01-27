@@ -4,6 +4,7 @@
 
 | **Attribute** | **Details** |
 |---------------|-------------|
+| **Project Duration** | 350 Hours |
 | **Technologies** | Java 21, Spring Framework 6.2.2, HAPI FHIR R4 (6.6.2), REST |
 | **Goal** | Create a native FHIR facade for OpenELIS enabling direct FHIR transactions without external HAPI JPA server dependency |
 
@@ -28,7 +29,19 @@
 
 OpenELIS Global currently implements FHIR interoperability through a **parallel HAPI FHIR JPA server** architecture. While functional, this creates significant challenges around data synchronization, operational complexity, and potential data consistency issues.
 
-This proposal outlines the creation of a **native FHIR facade layer** that exposes OpenELIS data directly as FHIR resources, eliminating the need for a separate FHIR server while maintaining full FHIR R4 compliance.
+This proposal outlines the creation of a **native FHIR facade layer** that exposes OpenELIS data directly as FHIR resources. 
+
+### GSOC Scope vs Long-Term Vision
+
+| Aspect | GSOC 2026 Scope | Long-Term Vision |
+|--------|-----------------|------------------|
+| **Architecture** | Facade runs **in parallel** with HAPI JPA server | Facade **replaces** HAPI JPA server |
+| **FHIR Coverage** | Priority resources (Patient, ServiceRequest, Task, DiagnosticReport, Observation) | All FHIR resources currently supported |
+| **Traffic Routing** | Configurable routing: facade vs HAPI per resource type | 100% traffic to facade |
+| **HAPI Server** | **Retained** as fallback and for unsupported operations | **Removed** from deployment |
+| **Data Flow** | Dual-write during transition (OpenELIS → both servers) | Single source (OpenELIS only) |
+
+> **GSOC Deliverable**: A working FHIR facade for **priority resources** that can handle core lab workflows, running alongside the existing HAPI server with configurable traffic routing.
 
 ---
 
@@ -252,7 +265,70 @@ Based on code analysis, the following FHIR R4 resources are currently transforme
 
 ## Proposed Architecture
 
-### New Architecture Overview
+### GSOC Architecture: Parallel Operation Mode
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                   GSOC ARCHITECTURE: PARALLEL OPERATION MODE                     │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                  │
+│   ┌──────────────┐                                                              │
+│   │   External   │                                                              │
+│   │   Systems    │                                                              │
+│   └──────┬───────┘                                                              │
+│          │                                                                       │
+│          ▼                                                                       │
+│   ┌─────────────────────────────────────────────────────────────────────────┐   │
+│   │                         Nginx Proxy                                     │   │
+│   │  ┌─────────────────────────────────────────────────────────────────┐    │   │
+│   │  │                    FHIR Router (NEW)                            │    │   │
+│   │  │                                                                 │    │   │
+│   │  │   Route by Resource Type + Operation:                           │    │   │
+│   │  │   ┌─────────────────┬─────────────────┬─────────────────────┐   │    │   │
+│   │  │   │ Resource        │ Facade Ready?   │ Route To            │   │    │   │
+│   │  │   ├─────────────────┼─────────────────┼─────────────────────┤   │    │   │
+│   │  │   │ Patient         │ ✅ Yes          │ OpenELIS Facade     │   │    │   │
+│   │  │   │ ServiceRequest  │ ✅ Yes          │ OpenELIS Facade     │   │    │   │
+│   │  │   │ Task            │ ✅ Yes          │ OpenELIS Facade     │   │    │   │
+│   │  │   │ DiagnosticReport│ ✅ Yes          │ OpenELIS Facade     │   │    │   │
+│   │  │   │ Observation     │ ✅ Yes          │ OpenELIS Facade     │   │    │   │
+│   │  │   │ Specimen        │ ⏳ Phase 2      │ HAPI JPA Server     │   │    │   │
+│   │  │   │ Practitioner    │ ⏳ Phase 2      │ HAPI JPA Server     │   │    │   │
+│   │  │   │ Organization    │ ⏳ Phase 2      │ HAPI JPA Server     │   │    │   │
+│   │  │   │ Location        │ ⏳ Post-GSOC    │ HAPI JPA Server     │   │    │   │
+│   │  │   │ Bundle/Transaction│ ⏳ Post-GSOC  │ HAPI JPA Server     │   │    │   │
+│   │  │   └─────────────────┴─────────────────┴─────────────────────┘   │    │   │
+│   │  └─────────────────────────────────────────────────────────────────┘    │   │
+│   └─────────────────────────────────────────────────────────────────────────┘   │
+│          │                                           │                          │
+│          │ Facade-Ready Resources                    │ Fallback Resources       │
+│          ▼                                           ▼                          │
+│   ┌─────────────────────────┐                 ┌─────────────────────────┐       │
+│   │  OpenELIS Application   │                 │  HAPI FHIR JPA Server   │       │
+│   │  ┌───────────────────┐  │                 │  (Existing - Retained)  │       │
+│   │  │  FHIR Facade      │  │                 │                         │       │
+│   │  │  /api/fhir/*      │  │                 │  fhir.openelis.org:8443 │       │
+│   │  └─────────┬─────────┘  │                 │                         │       │
+│   │            │            │                 └────────────┬────────────┘       │
+│   │  ┌─────────▼─────────┐  │                              │                    │
+│   │  │  OpenELIS Services│  │                              │                    │
+│   │  └─────────┬─────────┘  │                              │                    │
+│   │            │            │                              │                    │
+│   └────────────┼────────────┘                              │                    │
+│                │                                           │                    │
+│                ▼                                           ▼                    │
+│   ┌─────────────────────────────────────────────────────────────────────────┐   │
+│   │                       PostgreSQL Database                               │   │
+│   │   ┌─────────────────────────────┐   ┌─────────────────────────────┐     │   │
+│   │   │  OpenELIS Schema            │   │  HAPI FHIR Schema           │     │   │
+│   │   │  (Source of Truth)          │   │  (HFJ_* tables - retained)  │     │   │
+│   │   └─────────────────────────────┘   └─────────────────────────────┘     │   │
+│   └─────────────────────────────────────────────────────────────────────────┘   │
+│                                                                                  │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Long-Term Target Architecture (Post-GSOC)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
@@ -593,126 +669,206 @@ Based on code analysis, the following FHIR R4 resources are currently transforme
 
 ## Implementation Strategy
 
-### Phase-by-Phase Approach
+### GSOC Implementation Strategy
+
+#### Priority Resource Selection
+
+Resources are prioritized based on:
+1. **Core Lab Workflow Impact** - Essential for order-to-result flow
+2. **Integration Frequency** - Most commonly used by external systems (OpenMRS, OpenHIM)
+3. **Implementation Complexity** - Balance quick wins with complex features
+4. **Existing Transform Coverage** - Leverage existing FhirTransformService code
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│                        IMPLEMENTATION PHASES                                     │
+│                     GSOC RESOURCE PRIORITY MATRIX                                │
 ├─────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                  │
-│   PHASE 1: Foundation (80 hours)                                                │
-│   ══════════════════════════════                                                │
+│   PRIORITY 1 (Must Have - GSOC Core Deliverables)                               │
+│   ═══════════════════════════════════════════════                               │
+│   ┌────────────────────┬──────────────────┬─────────────────────────────────┐   │
+│   │ Resource           │ Operations       │ Rationale                       │   │
+│   ├────────────────────┼──────────────────┼─────────────────────────────────┤   │
+│   │ Patient            │ Read, Search,    │ Foundation for all lab orders   │   │
+│   │                    │ Create, Update   │ Most external queries           │   │
+│   ├────────────────────┼──────────────────┼─────────────────────────────────┤   │
+│   │ Task               │ Read, Search,    │ Order workflow orchestration    │   │
+│   │                    │ Create, Update   │ Critical for OpenMRS/OpenHIM    │   │
+│   ├────────────────────┼──────────────────┼─────────────────────────────────┤   │
+│   │ ServiceRequest     │ Read, Search     │ Lab order representation        │   │
+│   │                    │                  │ Linked to Task workflow         │   │
+│   ├────────────────────┼──────────────────┼─────────────────────────────────┤   │
+│   │ DiagnosticReport   │ Read, Search     │ Final lab results               │   │
+│   │                    │                  │ Primary query by external sys   │   │
+│   ├────────────────────┼──────────────────┼─────────────────────────────────┤   │
+│   │ Observation        │ Read, Search     │ Individual test results         │   │
+│   │                    │                  │ Referenced by DiagnosticReport  │   │
+│   └────────────────────┴──────────────────┴─────────────────────────────────┘   │
 │                                                                                  │
-│   Week 1-2: HAPI Plain Server Setup                                             │
+│   PRIORITY 2 (Should Have - If Time Permits)                                    │
+│   ══════════════════════════════════════════                                    │
+│   ┌────────────────────┬──────────────────┬─────────────────────────────────┐   │
+│   │ Specimen           │ Read, Search     │ Sample tracking                 │   │
+│   │ Practitioner       │ Read, Search     │ Provider lookup                 │   │
+│   │ Organization       │ Read, Search     │ Facility information            │   │
+│   └────────────────────┴──────────────────┴─────────────────────────────────┘   │
+│                                                                                  │
+│   PRIORITY 3 (Nice to Have - Post-GSOC)                                         │
+│   ═════════════════════════════════════                                         │
+│   ┌────────────────────┬──────────────────┬─────────────────────────────────┐   │
+│   │ Location           │ Full CRUD        │ Storage hierarchy (IHE mCSD)    │   │
+│   │ Bundle/Transaction │ Transaction ops  │ Complex atomic operations       │   │
+│   │ QuestionnaireResp  │ Create           │ Intake forms                    │   │
+│   └────────────────────┴──────────────────┴─────────────────────────────────┘   │
+│                                                                                  │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Phase-by-Phase Approach (GSOC Timeline)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                   GSOC IMPLEMENTATION PHASES (350 Hours)                         │
+├─────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                  │
+│   PHASE 1: Foundation & Infrastructure (80 hours)                               │
+│   ═══════════════════════════════════════════════                               │
+│                                                                                  │
+│   Week 1-2: HAPI Plain Server Setup (Parallel Mode)                             │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
 │   │  • Configure HAPI FHIR Plain Server as Spring @Bean                  │       │
-│   │  • Register servlet at /fhir/* endpoint                              │       │
-│   │  • Implement CapabilityStatement provider                            │       │
+│   │  • Register servlet at /api/fhir/* endpoint (different from HAPI)   │       │
+│   │  • Implement CapabilityStatement provider (partial capabilities)     │       │
 │   │  • Set up server interceptors (logging, validation)                  │       │
 │   │  • Configure security integration with Spring Security               │       │
 │   │  • Create base ResourceProvider abstract class                       │       │
+│   │  • Implement FhirRouterService for traffic routing decisions         │       │
+│   │  • Configuration: fhir.facade.enabled.resources=Patient,Task,...     │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
 │   Deliverables:                                                                 │
-│   • GET /fhir/metadata returns valid CapabilityStatement                        │
+│   • GET /api/fhir/metadata returns valid CapabilityStatement                    │
 │   • Basic authentication/authorization working                                   │
 │   • Logging and audit trail functional                                          │
+│   • Router can direct traffic to facade or HAPI based on config                 │
 │                                                                                  │
 │   ───────────────────────────────────────────────────────────────────────────── │
 │                                                                                  │
-│   PHASE 2: Core Resource Providers (120 hours)                                  │
-│   ════════════════════════════════════════════                                  │
+│   PHASE 2: Priority 1 Resource Providers (120 hours)                           │
+│   ═══════════════════════════════════════════════════                           │
 │                                                                                  │
-│   Week 3-5: Patient, Practitioner, Organization                                 │
+│   Week 3-4: Patient Resource Provider (Core Foundation)                         │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
 │   │  PatientResourceProvider:                                            │       │
-│   │  • @Read: GET /fhir/Patient/{id}                                     │       │
-│   │  • @Search: GET /fhir/Patient?name=...&identifier=...                │       │
-│   │  • @Create: POST /fhir/Patient                                       │       │
-│   │  • @Update: PUT /fhir/Patient/{id}                                   │       │
-│   │  • Enhanced bidirectional transforms                                 │       │
+│   │  • @Read: GET /api/fhir/Patient/{id}                                 │       │
+│   │  • @Search: GET /api/fhir/Patient?name=...&identifier=...            │       │
+│   │  • @Create: POST /api/fhir/Patient                                   │       │
+│   │  • @Update: PUT /api/fhir/Patient/{id}                               │       │
+│   │  • Enhanced bidirectional transforms (reuse FhirTransformService)    │       │
+│   │  • Search params: identifier, name, birthdate, gender                │       │
 │   │                                                                      │       │
-│   │  PractitionerResourceProvider:                                       │       │
-│   │  • CRUD operations mapped to Provider entity                         │       │
-│   │                                                                      │       │
-│   │  OrganizationResourceProvider:                                       │       │
-│   │  • CRUD operations mapped to Organization entity                     │       │
+│   │  Validation:                                                         │       │
+│   │  • Compare facade response vs HAPI response for same queries         │       │
+│   │  • Ensure data parity before enabling in production                  │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
-│   Week 6-7: Specimen, ServiceRequest, Task                                      │
+│   Week 5-6: Task & ServiceRequest Providers (Order Workflow)                    │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │  SpecimenResourceProvider:                                           │       │
-│   │  • Mapped to SampleItem with Sample context                          │       │
-│   │  • Support _include for Patient reference                            │       │
+│   │  TaskResourceProvider:                                               │       │
+│   │  • Order orchestration support (critical for OpenMRS integration)    │       │
+│   │  • Status-based searching (requested, accepted, completed)           │       │
+│   │  • @Read, @Search, @Create, @Update                                  │       │
+│   │  • basedOn reference resolution to ServiceRequest                    │       │
 │   │                                                                      │       │
 │   │  ServiceRequestResourceProvider:                                     │       │
 │   │  • Complex mapping to Analysis with Test info                        │       │
-│   │  • Handle order workflow status transitions                          │       │
-│   │                                                                      │       │
-│   │  TaskResourceProvider:                                               │       │
-│   │  • Order orchestration support                                       │       │
-│   │  • Status-based searching                                            │       │
+│   │  • @Read, @Search (read-heavy, write via Task workflow)              │       │
+│   │  • Search params: identifier, status, patient, code                  │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
-│   ───────────────────────────────────────────────────────────────────────────── │
-│                                                                                  │
-│   PHASE 3: Lab Results Resources (80 hours)                                     │
-│   ═════════════════════════════════════════                                     │
-│                                                                                  │
-│   Week 8-9: Observation, DiagnosticReport                                       │
+│   Week 7-8: DiagnosticReport & Observation (Results)                            │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  DiagnosticReportResourceProvider:                                   │       │
+│   │  • Aggregate finalized Analysis results                              │       │
+│   │  • @Read, @Search (primarily read-only)                              │       │
+│   │  • _include for Observation references                               │       │
+│   │  • Search params: patient, status, code, date                        │       │
+│   │                                                                      │       │
 │   │  ObservationResourceProvider:                                        │       │
 │   │  • Map Result entity with value types handling                       │       │
 │   │  • Numeric, coded, string value support                              │       │
-│   │  • Reference ranges in interpretation                                │       │
-│   │  • _revinclude for DiagnosticReport                                  │       │
-│   │                                                                      │       │
-│   │  DiagnosticReportResourceProvider:                                   │       │
-│   │  • Aggregate finalized Analysis results                              │       │
-│   │  • Include related Observations                                      │       │
-│   │  • PDF attachment support (future)                                   │       │
-│   └─────────────────────────────────────────────────────────────────────┘       │
-│                                                                                  │
-│   Week 10: Location Provider                                                    │
-│   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │  LocationResourceProvider:                                           │       │
-│   │  • Storage hierarchy (Room→Device→Shelf→Rack→Box)                    │       │
-│   │  • partOf references for hierarchy                                   │       │
-│   │  • IHE mCSD profile compliance                                       │       │
+│   │  • @Read, @Search                                                    │       │
+│   │  • Search params: patient, code, date, status                        │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
 │   ───────────────────────────────────────────────────────────────────────────── │
 │                                                                                  │
-│   PHASE 4: Advanced Features (50 hours)                                         │
-│   ═════════════════════════════════════                                         │
+│   PHASE 3: Priority 2 Resources & Hardening (80 hours)                         │
+│   ═════════════════════════════════════════════════════                         │
 │                                                                                  │
-│   Week 11-12: Transaction Bundles & Search                                      │
+│   Week 9-10: Priority 2 Resources (If Time Permits)                             │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │  TransactionProcessor:                                               │       │
-│   │  • Handle FHIR Transaction bundles (all-or-nothing)                  │       │
-│   │  • Temporary reference resolution (urn:uuid:...)                     │       │
-│   │  • Conditional create/update support                                 │       │
-│   │  • Batch bundle support                                              │       │
+│   │  SpecimenResourceProvider:                                           │       │
+│   │  • Mapped to SampleItem with Sample context                          │       │
+│   │  • @Read, @Search                                                    │       │
+│   │  • Support _include for Patient reference                            │       │
 │   │                                                                      │       │
-│   │  Advanced Search:                                                    │       │
-│   │  • Chained parameters (Patient.name)                                 │       │
-│   │  • _include/_revinclude optimization                                 │       │
-│   │  • Pagination with _count, _offset                                   │       │
-│   │  • Sorting with _sort                                                │       │
+│   │  PractitionerResourceProvider:                                       │       │
+│   │  • Map to Provider entity                                            │       │
+│   │  • @Read, @Search (read-only for GSOC)                               │       │
+│   │                                                                      │       │
+│   │  OrganizationResourceProvider:                                       │       │
+│   │  • Map to Organization entity                                        │       │
+│   │  • @Read, @Search (read-only for GSOC)                               │       │
+│   └─────────────────────────────────────────────────────────────────────┘       │
+│                                                                                  │
+│   Week 11: Error Handling & Edge Cases                                          │
+│   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  Hardening:                                                          │       │
+│   │  • Comprehensive error handling (OperationOutcome)                   │       │
+│   │  • Graceful fallback to HAPI when facade fails                       │       │
+│   │  • Input validation and sanitization                                 │       │
+│   │  • Rate limiting consideration                                       │       │
+│   │  • Logging and monitoring integration                                │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
 │   ───────────────────────────────────────────────────────────────────────────── │
 │                                                                                  │
-│   PHASE 5: Migration & Testing (20 hours)                                       │
-│   ═══════════════════════════════════════                                       │
+│   PHASE 4: Testing & Integration (50 hours)                                     │
+│   ══════════════════════════════════════════                                    │
 │                                                                                  │
-│   Week 13: Integration Testing & Documentation                                  │
+│   Week 12: Testing & Validation                                                 │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │  • FHIR compliance testing (FHIR Touchstone)                         │       │
-│   │  • Performance benchmarking vs old architecture                      │       │
-│   │  • Integration tests with OpenMRS, OpenHIM                           │       │
-│   │  • Migration scripts for existing deployments                        │       │
-│   │  • Documentation and API guides                                      │       │
+│   │  Testing Strategy (Parallel Validation):                             │       │
+│   │  • Unit tests for all resource providers (JUnit 4 + Mockito)         │       │
+│   │  • Integration tests comparing facade vs HAPI responses              │       │
+│   │  • FHIR validation using HAPI FHIR Validator                         │       │
+│   │  • Performance benchmarking (facade should be faster)                │       │
+│   │                                                                      │       │
+│   │  Comparison Test Suite:                                              │       │
+│   │  • Run same queries against facade and HAPI                          │       │
+│   │  • Compare response structure, data completeness                     │       │
+│   │  • Flag discrepancies for investigation                              │       │
+│   └─────────────────────────────────────────────────────────────────────┘       │
+│                                                                                  │
+│   ───────────────────────────────────────────────────────────────────────────── │
+│                                                                                  │
+│   PHASE 5: Documentation & Handoff (20 hours)                                   │
+│   ═══════════════════════════════════════════                                   │
+│                                                                                  │
+│   Week 13: Documentation & Future Roadmap                                       │
+│   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  Documentation:                                                      │       │
+│   │  • API documentation for implemented resources                       │       │
+│   │  • Configuration guide for parallel operation                        │       │
+│   │  • Troubleshooting guide                                             │       │
+│   │  • Developer guide for adding new resource providers                 │       │
+│   │                                                                      │       │
+│   │  Future Roadmap:                                                     │       │
+│   │  • Document remaining resources to implement post-GSOC               │       │
+│   │  • Transaction bundle implementation plan                            │       │
+│   │  • Full HAPI removal migration path                                  │       │
+│   │  • Performance optimization opportunities                            │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
 └─────────────────────────────────────────────────────────────────────────────────┘
@@ -852,90 +1008,132 @@ Based on code analysis, the following FHIR R4 resources are currently transforme
 
 ---
 
-## Migration Strategy
+## Deployment Strategy
 
-### Phased Migration Approach
+### GSOC Deployment: Parallel Operation
+
+During and immediately after GSOC, the facade runs alongside HAPI with configurable routing.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│                          MIGRATION STRATEGY                                      │
+│                    GSOC DEPLOYMENT: PARALLEL OPERATION                           │
 ├─────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                  │
-│   STAGE 1: Parallel Operation (Week 1-8)                                        │
-│   ══════════════════════════════════════                                        │
+│   CONFIGURATION-DRIVEN ROUTING                                                  │
+│   ════════════════════════════                                                  │
+│                                                                                  │
+│   common.properties:                                                            │
+│   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  # Enable facade for specific resources (GSOC deliverables)         │       │
+│   │  fhir.facade.enabled=true                                           │       │
+│   │  fhir.facade.resources=Patient,Task,ServiceRequest,                 │       │
+│   │                        DiagnosticReport,Observation                 │       │
+│   │                                                                     │       │
+│   │  # HAPI server still required for other resources                   │       │
+│   │  org.openelisglobal.fhirstore.uri=https://fhir.openelis.org:8443/   │       │
+│   │                                                                     │       │
+│   │  # Fallback to HAPI if facade fails                                 │       │
+│   │  fhir.facade.fallback.enabled=true                                  │       │
+│   └─────────────────────────────────────────────────────────────────────┘       │
+│                                                                                  │
+│   REQUEST ROUTING FLOW                                                          │
+│   ════════════════════                                                          │
 │                                                                                  │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
 │   │                                                                     │       │
-│   │   External       ┌──────────────────┐                               │       │
-│   │   Systems ──────►│ Nginx Proxy      │                               │       │
-│   │                  │                  │                               │       │
-│   │                  │  /fhir/* ────────┼──► HAPI FHIR JPA (existing)   │       │
-│   │                  │                  │        ▲                      │       │
-│   │                  │  /fhir-new/* ────┼──► FHIR Facade (new)          │       │
-│   │                  │                  │        │                      │       │
-│   │                  └──────────────────┘        │                      │       │
-│   │                                              │ Compare              │       │
-│   │                                              ▼ responses            │       │
-│   │                                    ┌──────────────────┐             │       │
-│   │                                    │ Validation       │             │       │
-│   │                                    │ Service          │             │       │
-│   │                                    └──────────────────┘             │       │
+│   │   GET /fhir/Patient/123                                             │       │
+│   │         │                                                           │       │
+│   │         ▼                                                           │       │
+│   │   ┌─────────────────┐                                               │       │
+│   │   │ FhirRouterServlet│                                              │       │
+│   │   └────────┬────────┘                                               │       │
+│   │            │                                                        │       │
+│   │            ▼                                                        │       │
+│   │   ┌─────────────────┐                                               │       │
+│   │   │ Is "Patient" in │                                               │       │
+│   │   │ facade.resources?│                                              │       │
+│   │   └────────┬────────┘                                               │       │
+│   │            │                                                        │       │
+│   │       YES  │  NO                                                    │       │
+│   │            │                                                        │       │
+│   │   ┌────────▼────────┐    ┌─────────────────────┐                    │       │
+│   │   │  FHIR Facade    │    │  Proxy to HAPI JPA  │                    │       │
+│   │   │  (OpenELIS)     │    │  Server             │                    │       │
+│   │   └────────┬────────┘    └──────────┬──────────┘                    │       │
+│   │            │                        │                               │       │
+│   │            │  On Error + Fallback   │                               │       │
+│   │            │  Enabled?              │                               │       │
+│   │            └────────────────────────┤                               │       │
+│   │                                     │                               │       │
+│   │                                     ▼                               │       │
+│   │                              ┌─────────────┐                        │       │
+│   │                              │  Response   │                        │       │
+│   │                              └─────────────┘                        │       │
 │   │                                                                     │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
-│   Actions:                                                                      │
-│   • Deploy facade at /fhir-new/* for testing                                    │
-│   • Run validation comparing responses                                          │
-│   • Fix discrepancies                                                           │
-│                                                                                  │
-│   ───────────────────────────────────────────────────────────────────────────── │
-│                                                                                  │
-│   STAGE 2: Traffic Splitting (Week 9-10)                                        │
-│   ══════════════════════════════════════                                        │
+│   GSOC END STATE                                                                │
+│   ══════════════                                                                │
 │                                                                                  │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │                                                                     │       │
-│   │   External       ┌──────────────────┐                               │       │
-│   │   Systems ──────►│ Nginx Proxy      │                               │       │
-│   │                  │                  │                               │       │
-│   │                  │  /fhir/* ────────┼──► FHIR Facade (80%)          │       │
-│   │                  │         │        │                               │       │
-│   │                  │         └────────┼──► HAPI FHIR JPA (20%)        │       │
-│   │                  │                  │        (fallback)             │       │
-│   │                  └──────────────────┘                               │       │
-│   │                                                                     │       │
+│   │  Resource          │ Served By      │ Status                       │       │
+│   │  ──────────────────┼────────────────┼────────────────────────────── │       │
+│   │  Patient           │ FHIR Facade    │ ✅ GSOC Complete              │       │
+│   │  Task              │ FHIR Facade    │ ✅ GSOC Complete              │       │
+│   │  ServiceRequest    │ FHIR Facade    │ ✅ GSOC Complete              │       │
+│   │  DiagnosticReport  │ FHIR Facade    │ ✅ GSOC Complete              │       │
+│   │  Observation       │ FHIR Facade    │ ✅ GSOC Complete              │       │
+│   │  Specimen          │ HAPI JPA       │ ⏳ Post-GSOC                  │       │
+│   │  Practitioner      │ HAPI JPA       │ ⏳ Post-GSOC                  │       │
+│   │  Organization      │ HAPI JPA       │ ⏳ Post-GSOC                  │       │
+│   │  Location          │ HAPI JPA       │ ⏳ Post-GSOC                  │       │
+│   │  Bundle/Transaction│ HAPI JPA       │ ⏳ Post-GSOC                  │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
-│   Actions:                                                                      │
-│   • Gradually shift traffic to facade                                           │
-│   • Monitor error rates and latency                                             │
-│   • Keep HAPI as fallback                                                       │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Post-GSOC Migration Strategy
+
+### Long-Term: Full HAPI Removal
+
+```
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                 POST-GSOC MIGRATION STRATEGY (Future Work)                       │
+├─────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                  │
-│   ───────────────────────────────────────────────────────────────────────────── │
-│                                                                                  │
-│   STAGE 3: Full Cutover (Week 11-12)                                            │
-│   ══════════════════════════════════                                            │
+│   STAGE 1: Complete Resource Coverage (Post-GSOC Phase 1)                       │
+│   ═══════════════════════════════════════════════════════                       │
 │                                                                                  │
 │   ┌─────────────────────────────────────────────────────────────────────┐       │
-│   │                                                                     │       │
-│   │   External       ┌──────────────────┐                               │       │
-│   │   Systems ──────►│ Nginx Proxy      │                               │       │
-│   │                  │                  │                               │       │
-│   │                  │  /fhir/* ────────┼──► FHIR Facade (100%)         │       │
-│   │                  │                  │                               │       │
-│   │                  └──────────────────┘                               │       │
-│   │                                                                     │       │
-│   │                  ┌──────────────────┐                               │       │
-│   │                  │ HAPI FHIR JPA    │  ← REMOVED                    │       │
-│   │                  │ (decommissioned) │                               │       │
-│   │                  └──────────────────┘                               │       │
-│   │                                                                     │       │
+│   │  • Implement remaining resource providers:                          │       │
+│   │    - Specimen, Practitioner, Organization, Location                 │       │
+│   │  • Implement Transaction Bundle support                             │       │
+│   │  • Implement advanced search features (_include, chaining)          │       │
+│   │  • Achieve 100% resource parity with HAPI                           │       │
 │   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
-│   Actions:                                                                      │
-│   • Remove HAPI container from docker-compose                                   │
-│   • Update documentation                                                        │
-│   • Archive HAPI FHIR tables (optional)                                         │
+│   STAGE 2: Traffic Migration (Post-GSOC Phase 2)                                │
+│   ══════════════════════════════════════════════                                │
+│                                                                                  │
+│   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  • Route 100% traffic to facade for all resources                   │       │
+│   │  • Keep HAPI as cold standby (no active traffic)                    │       │
+│   │  • Monitor for edge cases and issues                                │       │
+│   │  • Run parallel validation for 2-4 weeks                            │       │
+│   └─────────────────────────────────────────────────────────────────────┘       │
+│                                                                                  │
+│   STAGE 3: HAPI Decommission (Post-GSOC Phase 3)                                │
+│   ══════════════════════════════════════════════                                │
+│                                                                                  │
+│   ┌─────────────────────────────────────────────────────────────────────┐       │
+│   │  • Remove HAPI container from docker-compose                        │       │
+│   │  • Archive HFJ_* tables (optional, for compliance)                  │       │
+│   │  • Update all documentation                                         │       │
+│   │  • Reclaim ~500MB memory footprint                                  │       │
+│   └─────────────────────────────────────────────────────────────────────┘       │
 │                                                                                  │
 │   ───────────────────────────────────────────────────────────────────────────── │
 │                                                                                  │
@@ -1037,46 +1235,78 @@ Based on code analysis, the following FHIR R4 resources are currently transforme
 
 ## Success Criteria
 
-### Acceptance Criteria
+### GSOC Acceptance Criteria
 
 | Criterion | Description | Validation Method |
 |-----------|-------------|-------------------|
-| **FHIR R4 Compliance** | All supported resources pass FHIR validation | FHIR Touchstone tests |
-| **Functional Parity** | All existing FHIR operations work identically | Integration test suite |
+| **FHIR R4 Compliance** | Priority 1 resources pass FHIR validation | HAPI FHIR Validator |
+| **Functional Parity** | Facade returns same data as HAPI for supported resources | Comparison test suite |
 | **Performance** | Response time ≤ 200ms for single resource read | Performance benchmarks |
-| **Transaction Support** | All-or-nothing transaction bundles work correctly | Transaction test suite |
-| **Search Functionality** | Support all current search parameters | Search test matrix |
-| **No Data Loss** | Zero data loss during migration | Audit comparison |
-| **Container Reduction** | HAPI FHIR container removed from deployment | Docker compose validation |
-| **Resource Efficiency** | Memory footprint reduced by ~500MB | Container metrics |
+| **Parallel Operation** | Facade and HAPI run simultaneously without conflicts | Integration tests |
+| **Configurable Routing** | Traffic can be routed per-resource type via config | Configuration tests |
+| **Fallback Mechanism** | Graceful fallback to HAPI when facade errors | Failure injection tests |
+| **Search Functionality** | Core search parameters work for Priority 1 resources | Search test matrix |
 | **Test Coverage** | >70% code coverage on facade layer | JaCoCo report |
-| **Documentation** | Complete API documentation | OpenAPI spec + guides |
+| **Documentation** | Developer guide for adding new providers | Documentation review |
+| **Handoff Ready** | Clear roadmap for remaining resources | Roadmap document |
 
-### Key Deliverables
+### Post-GSOC Success Criteria (Future)
+
+| Criterion | Description | Validation Method |
+|-----------|-------------|-------------------|
+| **Full Resource Parity** | All FHIR resources served by facade | Feature matrix |
+| **Transaction Support** | Transaction bundles work correctly | Transaction test suite |
+| **HAPI Removal** | HAPI container removed from deployment | Docker compose validation |
+| **Resource Efficiency** | Memory footprint reduced by ~500MB | Container metrics |
+
+### GSOC Key Deliverables
 
 1. **Code Deliverables**
-   - HAPI FHIR Plain Server configuration
-   - 9 Resource Providers (Patient, Practitioner, Organization, Specimen, ServiceRequest, Task, Observation, DiagnosticReport, Location)
-   - Transaction bundle processor
-   - Enhanced FhirTransformService
-   - Search handlers for each resource
+   - HAPI FHIR Plain Server configuration (embedded in OpenELIS)
+   - FhirRouterService for configurable traffic routing
+   - 5 Priority 1 Resource Providers:
+     - PatientResourceProvider
+     - TaskResourceProvider  
+     - ServiceRequestResourceProvider
+     - DiagnosticReportResourceProvider
+     - ObservationResourceProvider
+   - Enhanced FhirTransformService (bidirectional transforms)
+   - Search handlers for Priority 1 resources
 
 2. **Test Deliverables**
-   - Unit tests for all providers
-   - Integration tests with FHIR validation
+   - Unit tests for all implemented providers (JUnit 4 + Mockito)
+   - Comparison test suite (facade vs HAPI response validation)
+   - FHIR validation tests using HAPI FHIR Validator
    - Performance benchmark suite
-   - FHIR Touchstone compliance tests
 
 3. **Documentation Deliverables**
-   - API documentation (OpenAPI 3.0)
-   - Migration guide
-   - Developer guide
-   - Updated AGENTS.md / constitution
+   - API documentation for implemented resources
+   - Configuration guide for parallel operation
+   - Developer guide for adding new resource providers
+   - Post-GSOC roadmap for remaining resources
 
 4. **Infrastructure Deliverables**
-   - Updated docker-compose files
-   - Migration scripts
-   - Nginx configuration updates
+   - Updated docker-compose files (facade enabled alongside HAPI)
+   - Configuration properties for routing control
+   - Logging and monitoring integration
+
+### Post-GSOC Deliverables (Future Work)
+
+1. **Additional Resource Providers**
+   - SpecimenResourceProvider
+   - PractitionerResourceProvider
+   - OrganizationResourceProvider
+   - LocationResourceProvider
+
+2. **Advanced Features**
+   - Transaction bundle processor
+   - Advanced search (_include, _revinclude, chaining)
+   - FHIR Operations ($everything, $validate)
+
+3. **Migration Completion**
+   - Full traffic cutover to facade
+   - HAPI container removal
+   - HFJ_* table archival/removal
 
 ---
 
@@ -1147,3 +1377,5 @@ This proposal outlines a comprehensive plan to create a native FHIR facade layer
 - **Reduced Operational Overhead**: One less container to manage
 - **Better Performance**: No HTTP overhead for local FHIR operations
 - **Maintained Interoperability**: Full FHIR R4 compliance for external systems
+
+The 350-hour timeline is achievable with the phased approach, with clear milestones and deliverables at each stage.
