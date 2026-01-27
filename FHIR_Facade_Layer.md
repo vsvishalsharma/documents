@@ -4,7 +4,6 @@
 
 | **Attribute** | **Details** |
 |---------------|-------------|
-| **Project Duration** | 350 Hours |
 | **Technologies** | Java 21, Spring Framework 6.2.2, HAPI FHIR R4 (6.6.2), REST |
 | **Goal** | Create a native FHIR facade for OpenELIS enabling direct FHIR transactions without external HAPI JPA server dependency |
 
