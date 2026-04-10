@@ -1376,5 +1376,3 @@ This proposal outlines a comprehensive plan to create a native FHIR facade layer
 - **Reduced Operational Overhead**: One less container to manage
 - **Better Performance**: No HTTP overhead for local FHIR operations
 - **Maintained Interoperability**: Full FHIR R4 compliance for external systems
-
-The 350-hour timeline is achievable with the phased approach, with clear milestones and deliverables at each stage.
